@@ -1,22 +1,31 @@
 import argparse
+import logging
 import os
-import torch
-from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
-from exp.exp_imputation import Exp_Imputation
-from exp.exp_short_term_forecasting import Exp_Short_Term_Forecast
-from exp.exp_anomaly_detection import Exp_Anomaly_Detection
-from exp.exp_classification import Exp_Classification
-from utils.print_args import print_args
 import random
-import numpy as np
-import numpy as np
-import pandas as pd
 import re
 
-import os
+import numpy as np
+import torch
+
+from data_provider.data_factory import data_provider
+from exp.exp_anomaly_detection import Exp_Anomaly_Detection
+from exp.exp_classification import Exp_Classification
+from exp.exp_imputation import Exp_Imputation
+from exp.exp_long_term_forecasting import Exp_Long_Term_Forecast
+from exp.exp_short_term_forecasting import Exp_Short_Term_Forecast
+from revised_exp.exp_fit_full import Exp_FitFull
+from revised_exp.exp_fit_residual import Exp_FitResidual
+from revised_exp.legacy_ablation import apply_legacy_ablation
+from revised_exp.modes import ALL_ABLATION_MODES, FUSION_MODES, resolve_legacy_weight, validate_mode_args
+from revised_exp.results_logger import build_record, git_state, legacy_metrics, log_run
+from revised_exp.setting import build_setting
+from utils.print_args import print_args
+
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
-if __name__ == '__main__':
-    
+logger = logging.getLogger('run')
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description='TimesNet')
 
     # basic config
@@ -127,35 +136,47 @@ if __name__ == '__main__':
     parser.add_argument('--seed', type=int, default=2024, help='random seed')
     parser.add_argument('--save_name', type=str, default='result_longterm_forecast', help='save name')
     parser.add_argument('--use_fullmodel', type=int, default=0, help='use full model or just encoder')
-    parser.add_argument('--use_closedllm', type=int, default=0, help='use closedllm or not')    
+    parser.add_argument('--use_closedllm', type=int, default=0, help='use closedllm or not')
     parser.add_argument('--huggingface_token', type=str, help='your token of huggingface;need for llama3')
-    args = parser.parse_args()
-    domain= re.search(r'/([^/]+)$', args.root_path).group(1)
-    print("now running on domain {} model {} ".format(domain,args.model))
-    if args.model=="LightTS":   
-        if args.pred_len<args.seq_len:
-            args.seq_len=args.pred_len
-    if args.llm_model=="BERT":
-        args.llm_dim=768
-    elif args.llm_model=="GPT2":
-        args.llm_dim=768
-    elif args.llm_model=="LLAMA2":
-        args.llm_dim=4096
-    elif args.llm_model=="LLAMA3":
-        args.llm_dim=4096
-    elif args.llm_model=="GPT2M":
-        args.llm_dim=1024
-    elif args.llm_model=="GPT2L":
-        args.llm_dim=1280
-    elif args.llm_model=="GPT2XL":
-        args.llm_dim=1600
-    elif args.llm_model=="Doc2Vec":
-        args.llm_dim=64
-    elif args.llm_model=="ClosedLLM":
-        args.llm_model="BERT" #just for encoding
-        args.llm_dim=768
-        args.use_closedllm=1
 
+    # audit: explicit fusion / ablation control (see CLAUDE.md "Research plan")
+    parser.add_argument('--fusion_mode', type=str, default='legacy', choices=FUSION_MODES,
+                        help='legacy: (1-w) f + w (norm_H(G) + B); fit_residual / fit_full: f + G(text, A)')
+    parser.add_argument('--ablation_mode', type=str, default='full', choices=ALL_ABLATION_MODES,
+                        help='legacy: full|unimodal|prior_only|text_only|text_null|full_null; revised: full|zero_text')
+    parser.add_argument('--exp_tag', type=str, default='adhoc', help='experiment group in the results log')
+    parser.add_argument('--g_learning_rate', type=float, default=1e-3, help='learning rate of revised G')
+    parser.add_argument('--g_hidden', type=int, default=128, help='hidden width of revised G')
+    parser.add_argument('--results_log', type=str, default='notes/results/runs.jsonl',
+                        help='JSONL file that receives one record per finished run')
+    return parser
+
+
+def finalize_args(args):
+    """Upstream argument overrides followed by the audit's mode validation."""
+    if args.model == "LightTS":
+        if args.pred_len < args.seq_len:
+            args.seq_len = args.pred_len
+    if args.llm_model == "BERT":
+        args.llm_dim = 768
+    elif args.llm_model == "GPT2":
+        args.llm_dim = 768
+    elif args.llm_model == "LLAMA2":
+        args.llm_dim = 4096
+    elif args.llm_model == "LLAMA3":
+        args.llm_dim = 4096
+    elif args.llm_model == "GPT2M":
+        args.llm_dim = 1024
+    elif args.llm_model == "GPT2L":
+        args.llm_dim = 1280
+    elif args.llm_model == "GPT2XL":
+        args.llm_dim = 1600
+    elif args.llm_model == "Doc2Vec":
+        args.llm_dim = 64
+    elif args.llm_model == "ClosedLLM":
+        args.llm_model = "BERT"  # just for encoding
+        args.llm_dim = 768
+        args.use_closedllm = 1
 
     args.features = 'S'
     args.enc_in = 1
@@ -163,11 +184,54 @@ if __name__ == '__main__':
     args.c_out = 1
     args.text_emb = args.pred_len
     print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!overwrite features to 'S' for univariate time series data and dim=1")
+
+    validate_mode_args(args)
+    args.prompt_weight = resolve_legacy_weight(args)
+    return args
+
+
+def seed_everything(seed):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+
+def select_exp(args):
+    if args.task_name == 'long_term_forecast':
+        return {'legacy': Exp_Long_Term_Forecast,
+                'fit_residual': Exp_FitResidual,
+                'fit_full': Exp_FitFull}[args.fusion_mode]
+    if args.task_name == 'short_term_forecast':
+        return Exp_Short_Term_Forecast
+    if args.task_name == 'imputation':
+        return Exp_Imputation
+    if args.task_name == 'anomaly_detection':
+        return Exp_Anomaly_Detection
+    if args.task_name == 'classification':
+        return Exp_Classification
+    return Exp_Long_Term_Forecast
+
+
+def log_results(args, exp, setting, test_output):
+    if args.task_name != 'long_term_forecast':
+        return
+    main_metrics = legacy_metrics(setting) if args.fusion_mode == 'legacy' else test_output
+    # sigma of the train-split OT scaler, used to convert scaled metrics to original units.
+    train_sigma = float(data_provider(args, 'test')[0].scaler.scale_[0])
+    git = git_state()
+    for metrics in [*getattr(exp, 'extra_records', []), main_metrics]:
+        log_run(build_record(args, metrics, train_sigma, git), args.results_log)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    args = build_parser().parse_args()
+    domain = re.search(r'/([^/]+)$', args.root_path).group(1)
+    print("now running on domain {} model {} ".format(domain, args.model))
+    finalize_args(args)
     fix_seed = args.seed
     print("Now using seed {}".format(fix_seed))
-    random.seed(fix_seed)
-    torch.manual_seed(fix_seed)
-    np.random.seed(fix_seed)
+    seed_everything(fix_seed)
     args.use_gpu = True if torch.cuda.is_available() else False
 
     print(torch.cuda.is_available())
@@ -180,77 +244,36 @@ if __name__ == '__main__':
 
     print('Args in experiment:')
     print_args(args)
+    logger.info('fusion_mode=%s ablation_mode=%s w=%s exp_tag=%s',
+                args.fusion_mode, args.ablation_mode, args.prompt_weight, args.exp_tag)
 
-    if args.task_name == 'long_term_forecast':
-        Exp = Exp_Long_Term_Forecast
-    elif args.task_name == 'short_term_forecast':
-        Exp = Exp_Short_Term_Forecast
-    elif args.task_name == 'imputation':
-        Exp = Exp_Imputation
-    elif args.task_name == 'anomaly_detection':
-        Exp = Exp_Anomaly_Detection
-    elif args.task_name == 'classification':
-        Exp = Exp_Classification
-    else:
-        Exp = Exp_Long_Term_Forecast
+    if args.fusion_mode == 'legacy':
+        # Must precede Exp construction: the patches replace callables the legacy exp looks up.
+        apply_legacy_ablation(args.ablation_mode)
+    Exp = select_exp(args)
 
     if args.is_training:
         for ii in range(args.itr):
-            # setting record of experiments
             exp = Exp(args)  # set experiments
-            setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
-                args.task_name,
-                args.model_id,
-                args.model,
-                args.data,
-                args.features,
-                args.seq_len,
-                args.label_len,
-                args.pred_len,
-                args.d_model,
-                args.n_heads,
-                args.e_layers,
-                args.d_layers,
-                args.d_ff,
-                args.expand,
-                args.d_conv,
-                args.factor,
-                args.embed,
-                args.distil,
-                args.des, ii)
+            setting = build_setting(args, ii)
 
             print('>>>>>>>start training : {}>>>>>>>>>>>>>>>>>>>>>>>>>>'.format(setting))
             exp.train(setting)
 
             print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
-            now_mse=exp.test(setting, test=1)
+            test_output = exp.test(setting, test=1)
+            log_results(args, exp, setting, test_output)
             torch.cuda.empty_cache()
     else:
-        ii = 0
-        setting = '{}_{}_{}_{}_ft{}_sl{}_ll{}_pl{}_dm{}_nh{}_el{}_dl{}_df{}_expand{}_dc{}_fc{}_eb{}_dt{}_{}_{}'.format(
-            args.task_name,
-            args.model_id,
-            args.model,
-            args.data,
-            args.features,
-            args.seq_len,
-            args.label_len,
-            args.pred_len,
-            args.d_model,
-            args.n_heads,
-            args.e_layers,
-            args.d_layers,
-            args.d_ff,
-            args.expand,
-            args.d_conv,
-            args.factor,
-            args.embed,
-            args.distil,
-            args.des, ii)
+        setting = build_setting(args, 0)
 
         exp = Exp(args)  # set experiments
         print('>>>>>>>testing : {}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'.format(setting))
-        now_mse=exp.test(setting, test=1)
+        test_output = exp.test(setting, test=1)
+        log_results(args, exp, setting, test_output)
 
         torch.cuda.empty_cache()
-    
+
+
+if __name__ == '__main__':
+    main()
