@@ -1,7 +1,10 @@
 """Write Markdown result tables from notes/results/runs.jsonl into notes/summary_exp*.md.
 
 Tables live between <!-- AUTO:<block> START/END --> markers, so regenerating
-them leaves hand-written observations elsewhere in the file untouched.
+them leaves hand-written observations elsewhere in the file untouched. With 22
+backbones the per-(dataset, model) and per-config tables run to hundreds of
+rows, so they go to a separate notes/summary_exp*_detail.md; the main file keeps
+the tables pooled by model and by dataset.
 
     python -m revised_exp.summarize_results --exp exp1 --exp_tag main
     python -m revised_exp.summarize_results --exp exp2 --exp_tag main
@@ -27,6 +30,7 @@ EXP_MODES = {
 }
 DEFAULT_OUTPUT = {'exp1': 'notes/summary_exp1.md', 'exp2': 'notes/summary_exp2.md',
                   'repro': 'notes/summary_exp1.md'}
+DETAIL_OUTPUT = {'exp1': 'notes/summary_exp1_detail.md', 'exp2': 'notes/summary_exp2_detail.md'}
 BASELINE_MODE = 'legacy_unimodal'
 GROUP_KEYS = ['data', 'model', 'seq_len', 'pred_len']
 
@@ -130,22 +134,25 @@ def _reductions(agg, metric):
     return wide.rsub(base, axis=0).div(base, axis=0) * 100
 
 
-def _with_overall(frame, levels, reducer):
+def _with_overall(frame, levels, reducer, overall_only=False):
     """Rows per (data, model) followed by one ('ALL', model) row per model."""
-    per_dataset = frame.groupby(level=levels).apply(reducer)
     overall = frame.groupby(level='model').apply(reducer)
     overall.index = [('ALL', model) for model in overall.index]
+    if overall_only:
+        return list(overall.iterrows())
+    per_dataset = frame.groupby(level=levels).apply(reducer)
     return list(per_dataset.iterrows()) + list(overall.iterrows())
 
 
-def _horizon_average_table(agg, present, metric):
+def _horizon_average_table(agg, present, metric, overall_only=False):
     others = [m for m in present if m != BASELINE_MODE]
     reductions = _reductions(agg, metric)[others]
     rows = []
-    for (data, model), values in _with_overall(reductions, ['data', 'model'], lambda g: g.mean()):
+    for (data, model), values in _with_overall(reductions, ['data', 'model'], lambda g: g.mean(), overall_only):
         rows.append([data, model] + ['—' if v != v else f'{v:+.1f}%' for v in values])
+    scope = 'mean over every dataset and horizon' if overall_only else 'ALL = mean over every dataset and horizon'
     return (f'### {metric.upper()} reduction vs `{BASELINE_MODE}`, averaged over horizons '
-            f'(mean of per-horizon reductions; ALL = mean over every dataset and horizon)\n\n'
+            f'(mean of per-horizon reductions; {scope})\n\n'
             + _markdown(['data', 'model'] + others, rows))
 
 
@@ -178,37 +185,61 @@ def _contrast_cell(treatment, reference):
     return f'{change:+.1f}% ({wins}–{losses}, p={p_value:.2g})'
 
 
-def _contrast_table(raw, contrasts, metric):
+def _contrast_scopes(wide, by):
+    """(row key, pairs) for each row of a contrast table.
+
+    by='model': pooled over datasets per model, then over everything;
+    by='data': pooled over models per dataset; by='cell': one row per (data, model).
+    """
+    if by == 'model':
+        scopes = [(('ALL', model), wide.xs(model, level='model', drop_level=False))
+                  for model in sorted(wide.index.get_level_values('model').unique())]
+        return scopes + [(('ALL', 'ALL'), wide)]
+    if by == 'data':
+        return [((data, 'ALL'), wide.xs(data, level='data', drop_level=False))
+                for data in sorted(wide.index.get_level_values('data').unique())]
+    return [((data, model), wide.xs((data, model), level=('data', 'model'), drop_level=False))
+            for data, model in sorted(wide.index.droplevel(['seq_len', 'pred_len', 'seed']).unique())]
+
+
+_CONTRAST_TITLES = {
+    'model': 'by model (pooled over datasets, horizons and seeds)',
+    'data': 'by dataset (pooled over models, horizons and seeds)',
+    'cell': 'by dataset and model (pooled over horizons and seeds)',
+}
+
+
+def _contrast_table(raw, contrasts, metric, by):
     contrasts = [c for c in contrasts if {c[0], c[1]} <= set(raw['mode'])]
     if not contrasts:
         return None
     wide = raw.pivot_table(index=GROUP_KEYS + ['seed'], columns='mode', values=f'test_{metric}')
-    scopes = [((data, model), wide.xs((data, model), level=('data', 'model'), drop_level=False))
-              for data, model in wide.index.droplevel(['seq_len', 'pred_len', 'seed']).unique()]
-    scopes += [(('ALL', model), wide.xs(model, level='model', drop_level=False))
-               for model in wide.index.get_level_values('model').unique()]
-    scopes.append((('ALL', 'ALL'), wide))
-    rows = [list(key) + [_contrast_cell(frame[t], frame[r]) for t, r, _ in contrasts] for key, frame in scopes]
+    rows = [list(key) + [_contrast_cell(frame[t], frame[r]) for t, r, _ in contrasts]
+            for key, frame in _contrast_scopes(wide, by)]
     header = ['data', 'model'] + [f'{t} vs {r}' for t, r, _ in contrasts]
     legend = '\n'.join(f'- `{t}` vs `{r}`: {question}' for t, r, question in contrasts)
-    return (f'### Paired contrasts ({metric.upper()}): mean of (ref − treatment) / ref over (horizon, seed) pairs; '
-            f'positive = treatment better; (wins–losses, two-sided sign test p)\n\n{legend}\n\n'
-            + _markdown(header, rows))
+    return (f'### Paired contrasts {_CONTRAST_TITLES[by]} ({metric.upper()}): mean of (ref − treatment) / ref '
+            f'over paired (config, seed) runs; positive = treatment better; (wins–losses, two-sided sign test p)'
+            f'\n\n{legend}\n\n' + _markdown(header, rows))
 
 
 def experiment_tables(raw, modes, contrasts=()):
+    """(summary, detail) Markdown: pooled tables for the main file, the rest for the detail file."""
     agg = aggregate(raw)
     present = [m for m in modes if m in set(agg['mode'])]
-    sections = []
-    contrast = _contrast_table(raw, contrasts, 'mse')
-    if contrast:
-        sections.append(contrast)
+    summary, detail = [], []
+    for by, target in (('model', summary), ('data', summary), ('cell', detail)):
+        table = _contrast_table(raw, contrasts, 'mse', by)
+        if table:
+            target.append(table)
     if BASELINE_MODE in present and len(present) > 1:
-        sections += [_horizon_average_table(agg, present, 'mse'), _win_table(raw, present, 'mse'),
-                     _horizon_average_table(agg, present, 'mae')]
+        summary += [_horizon_average_table(agg, present, 'mse', overall_only=True),
+                    _horizon_average_table(agg, present, 'mae', overall_only=True)]
+        detail += [_horizon_average_table(agg, present, 'mse'), _win_table(raw, present, 'mse'),
+                   _horizon_average_table(agg, present, 'mae')]
     for metric in ('mse', 'mae'):
-        sections += _per_config_tables(agg, present, metric)
-    return '\n\n'.join(sections)
+        detail += _per_config_tables(agg, present, metric)
+    return '\n\n'.join(summary), '\n\n'.join(detail)
 
 
 def repro_table(agg):
@@ -259,17 +290,23 @@ def main():
     parser.add_argument('--exp_tag', nargs='+', required=True, help='exp_tag values to include')
     parser.add_argument('--results_log', default='notes/results/runs.jsonl')
     parser.add_argument('--output', default=None, help='Markdown file (default depends on --exp)')
+    parser.add_argument('--detail_output', default=None,
+                        help='Markdown file for per-(dataset, model) and per-config tables (exp1/exp2)')
     cli = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
 
     raw = dedup(load_runs(cli.results_log, cli.exp_tag), EXP_MODES[cli.exp])
-    content = repro_table(aggregate(raw)) if cli.exp == 'repro' else experiment_tables(raw, EXP_MODES[cli.exp],
-                                                                     CONTRASTS.get(cli.exp, ()))
+    if cli.exp == 'repro':
+        outputs = {cli.output or DEFAULT_OUTPUT[cli.exp]: repro_table(aggregate(raw))}
+    else:
+        summary, detail = experiment_tables(raw, EXP_MODES[cli.exp], CONTRASTS.get(cli.exp, ()))
+        outputs = {cli.output or DEFAULT_OUTPUT[cli.exp]: summary,
+                   cli.detail_output or DETAIL_OUTPUT[cli.exp]: detail}
     block = f'{cli.exp}_{"_".join(cli.exp_tag)}'
-    output = cli.output or DEFAULT_OUTPUT[cli.exp]
-    write_block(output, block, f'_Generated from `{cli.results_log}` (exp_tag: {", ".join(cli.exp_tag)})._\n\n'
-                + content)
-    logger.info('Wrote block %s to %s', block, output)
+    provenance = f'_Generated from `{cli.results_log}` (exp_tag: {", ".join(cli.exp_tag)})._\n\n'
+    for output, content in outputs.items():
+        write_block(output, block, provenance + content)
+        logger.info('Wrote block %s to %s', block, output)
 
 
 if __name__ == '__main__':
