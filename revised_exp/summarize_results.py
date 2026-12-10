@@ -11,6 +11,7 @@ the tables pooled by model and by dataset.
     python -m revised_exp.summarize_results --exp repro --exp_tag repro
 """
 import argparse
+import gzip
 import json
 import logging
 import os
@@ -62,7 +63,9 @@ PAPER_HEALTH_DLINEAR = {
 def load_runs(path, exp_tags):
     if not os.path.isfile(path):
         raise FileNotFoundError(f'Results log not found: {path}')
-    with open(path, encoding='utf-8') as fh:
+    # Transparently support compressed archives such as artifacts/runs_paper.jsonl.gz.
+    opener = gzip.open if path.endswith('.gz') else open
+    with opener(path, 'rt', encoding='utf-8') as fh:
         records = [json.loads(line) for line in fh if line.strip()]
     df = pd.DataFrame.from_records(records)
     if df.empty:
